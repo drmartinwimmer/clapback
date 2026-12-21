@@ -123,14 +123,42 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v23
 
-      - name: Cache Nix builds
-        uses: DeterminateSystems/magic-nix-cache-action@v15
-
       - name: Check Nix flake
         run: nix flake check
 
       - name: Build Nix package
         run: nix build
+
+      - name: Verify direnv devShell
+        run: |
+          set -euo pipefail
+          DIRENV_BIN="$(nix build --inputs-from . --flake-registry "" nixpkgs#direnv --no-link --print-out-paths | head -n 1)/bin"
+          export PATH="${DIRENV_BIN}:${PATH}"
+
+          expected_channel="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' rust-toolchain.toml | head -n 1)"
+
+          verify_workspace() {
+            local dir="$1"
+            direnv allow "$dir"
+            env -u IN_NIX_SHELL direnv exec "$dir" bash -euo pipefail -c '
+              test -n "${IN_NIX_SHELL:-}"
+              rustc --version | grep -qE "^rustc '"${expected_channel}"'(\.| )"
+              cargo --version
+              rustfmt --version
+              cargo clippy --version
+              cargo audit --version
+              taplo --version
+              prettier --version
+            '
+          }
+
+          verify_workspace "."
+
+          secondary_ws=".workspaces/ci-direnv-check"
+          trap 'rm -rf "$secondary_ws" && rmdir .workspaces 2>/dev/null || true' EXIT
+          mkdir -p "$secondary_ws"
+          cp .envrc flake.nix flake.lock rust-toolchain.toml "$secondary_ws/"
+          verify_workspace "$secondary_ws"
 
   auto-merge:
     name: Dependabot Auto-Merge
@@ -147,7 +175,7 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Auto-merge patch and minor updates
+      - name: Auto-merge patch, minor, and Nix flake updates
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -158,16 +186,18 @@ jobs:
           if [ "$UPDATE_TYPE" = "version-update:semver-patch" ] || [ "$UPDATE_TYPE" = "version-update:semver-minor" ]; then
             SHOULD_MERGE=true
           elif echo "$UPDATED_DEPS_JSON" | jq -e '
-            map(select((.newVersion // "") | test("^[0-9a-f]{40}$") | not))
-            | length > 0 and all(.updateType == "version-update:semver-patch" or .updateType == "version-update:semver-minor")
+            length > 0 and all(
+              (.updateType == "version-update:semver-patch" or .updateType == "version-update:semver-minor")
+              or ((.newVersion // "") | test("^[0-9a-f]{40}$"))
+            )
           ' > /dev/null; then
             SHOULD_MERGE=true
           fi
 
           if [ "$SHOULD_MERGE" = "true" ]; then
-            if ! gh pr merge --auto --merge "$PR_URL"; then
+            if ! gh pr merge --auto --squash "$PR_URL"; then
               for attempt in 1 2 3; do
-                if gh pr merge --merge "$PR_URL"; then
+                if gh pr merge --squash "$PR_URL"; then
                   break
                 fi
                 if [ "$attempt" -lt 3 ]; then
